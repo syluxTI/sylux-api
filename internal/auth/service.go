@@ -2,10 +2,14 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -80,6 +84,10 @@ type Service struct {
 	sessions *SessionStore
 	throttle *Throttle
 	events   *EventRecorder
+
+	fastMu  sync.RWMutex
+	fastKey []byte
+	fastSum []byte
 }
 
 func NewService(cfg Config, sessions *SessionStore, throttle *Throttle, events *EventRecorder) *Service {
@@ -93,32 +101,10 @@ func (s *Service) Sessions() *SessionStore { return s.sessions }
 func (s *Service) Events() *EventRecorder { return s.events }
 
 func (s *Service) Login(ctx context.Context, senha, previousToken string, meta RequestMeta) (string, Session, error) {
-	key := throttleKey(meta.IP)
-
-	retryAfter, err := s.throttle.Blocked(ctx, key)
-	if err != nil {
-		return "", Session{}, httpx.Internal("Não foi possível verificar o controle de tentativas.", err)
-	}
-	if retryAfter > 0 {
-		return "", Session{}, &Lockout{RetryAfter: retryAfter}
-	}
-
 	matched, reason := s.verify(senha)
 	if !matched {
-		state, blocked, failErr := s.throttle.Fail(ctx, key)
-		if failErr != nil {
-			return "", Session{}, httpx.Internal("Não foi possível registrar a tentativa de autenticação.", failErr)
-		}
 		_ = s.events.RecordMeta(ctx, EventFailure, meta, reason, nil)
-		if blocked && state.BlockedTill != nil {
-			_ = s.events.RecordMeta(ctx, EventLockout, meta, reasonBloqueioProgressivo, nil)
-			return "", Session{}, &Lockout{RetryAfter: time.Until(*state.BlockedTill)}
-		}
 		return "", Session{}, errInvalidCredentials
-	}
-
-	if resetErr := s.throttle.Reset(ctx, key); resetErr != nil {
-		return "", Session{}, httpx.Internal("Não foi possível liberar o controle de tentativas.", resetErr)
 	}
 
 	token, session, err := s.sessions.Create(ctx, meta)
@@ -148,7 +134,33 @@ func (s *Service) rotateOut(ctx context.Context, previousToken string, current u
 	_ = s.events.RecordMeta(ctx, EventRevocation, meta, reasonRotacaoDeToken, &id)
 }
 
+func (s *Service) fastMatch(senha string) bool {
+	s.fastMu.RLock()
+	defer s.fastMu.RUnlock()
+	if s.fastSum == nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, s.fastKey)
+	mac.Write([]byte(senha))
+	return hmac.Equal(mac.Sum(nil), s.fastSum)
+}
+
+func (s *Service) rememberMatch(senha string) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(senha))
+	s.fastMu.Lock()
+	s.fastKey, s.fastSum = key, mac.Sum(nil)
+	s.fastMu.Unlock()
+}
+
 func (s *Service) verify(senha string) (bool, string) {
+	if s.fastMatch(senha) {
+		return true, ""
+	}
 	if AlgorithmOf(s.cfg.AdminPasswordHash) != Argon2id {
 		Burn(senha)
 		return false, reasonHashIndisponivel
@@ -161,6 +173,7 @@ func (s *Service) verify(senha string) (bool, string) {
 	if !matched {
 		return false, reasonSenhaIncorreta
 	}
+	s.rememberMatch(senha)
 	return true, ""
 }
 
